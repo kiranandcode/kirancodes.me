@@ -1180,7 +1180,118 @@ holding export options."
 
 ;; (setq org-publish-cache nil)
 ;; (setq org-element-use-cache nil)
-;;;; Project Alist 
+;;;; RSS Feed
+(defvar site-base-url "https://kirancodes.me"
+  "Base URL of the site, used to build absolute links in the RSS feed.")
+
+(defun site-rss--escape (s)
+  "XML-escape string S for safe inclusion in an RSS document."
+  (if (not s) ""
+    (setq s (replace-regexp-in-string "&" "&amp;" s t t))
+    (setq s (replace-regexp-in-string "<" "&lt;" s t t))
+    (setq s (replace-regexp-in-string ">" "&gt;" s t t))
+    (setq s (replace-regexp-in-string "\"" "&quot;" s t t))
+    s))
+
+(defun site-rss--excerpt (file)
+  "Return a short plain-text excerpt from post FILE for an RSS description.
+Takes the first paragraph of the post body, strips Org markup and
+inline HTML snippets, and truncates it to a reasonable length."
+  (with-temp-buffer
+    (insert-file-contents file)
+    (goto-char (point-min))
+    ;; Move past the first headline and its property drawer, to the body.
+    (when (re-search-forward "^\\*+ " nil t)
+      (forward-line 1)
+      (when (looking-at "[ \t]*:PROPERTIES:")
+        (re-search-forward "^[ \t]*:END:[ \t]*$" nil t)
+        (forward-line 1)))
+    ;; Collect the first non-empty paragraph, skipping keywords, drawers,
+    ;; headlines and block delimiters.
+    (let ((lines '()) (done nil))
+      (while (and (not done) (not (eobp)))
+        (let ((line (string-trim
+                     (buffer-substring-no-properties
+                      (line-beginning-position) (line-end-position)))))
+          (cond
+           ((string-empty-p line) (when lines (setq done t)))
+           ((string-prefix-p "#+" line) nil)
+           ((string-prefix-p ":" line) nil)
+           ((string-match-p "^\\*+ " line) nil)
+           (t (push line lines))))
+        (forward-line 1))
+      (let ((text (mapconcat #'identity (nreverse lines) " ")))
+        ;; Strip inline HTML snippets and common Org markup.
+        (setq text (replace-regexp-in-string "@@html:.*?@@" "" text))
+        (setq text (replace-regexp-in-string
+                    "\\[\\[[^]]*\\]\\[\\([^]]*\\)\\]\\]" "\\1" text)) ; [[l][d]] -> d
+        (setq text (replace-regexp-in-string
+                    "\\[\\[\\([^]]*\\)\\]\\]" "\\1" text))            ; [[l]] -> l
+        (setq text (replace-regexp-in-string "[*/=~_+]" "" text))
+        (setq text (replace-regexp-in-string "---?" "-" text))
+        (setq text (replace-regexp-in-string "[ \t\n]+" " " text))
+        (setq text (string-trim text))
+        (if (> (length text) 300)
+            (concat (substring text 0 300) "…")
+          text)))))
+
+(defun org-publish-rss (plist)
+  "Generate an RSS 2.0 feed for the blog posts of the pages project.
+Intended as a `:completion-function'; PLIST is the project property
+list.  Writes rss.xml into the project's publishing directory."
+  (let* ((project (cons "pages" plist))
+         (base-dir (file-name-as-directory
+                    (expand-file-name (plist-get plist :base-directory))))
+         (pub-dir (file-name-as-directory
+                   (expand-file-name (plist-get plist :publishing-directory))))
+         (posts-dir (file-name-as-directory (expand-file-name "posts" base-dir)))
+         (files
+          (cl-remove-if-not
+           (lambda (f)
+             (and (string-suffix-p ".org" f)
+                  (file-exists-p f)
+                  (file-equal-p (file-name-directory f) posts-dir)
+                  (not (equal (org-publish-find-property f :hidden project 'html)
+                              "true"))))
+           (org-publish-get-base-files project)))
+         (entries
+          (sort (mapcar (lambda (f) (cons f (org-publish-find-date f project))) files)
+                (lambda (a b) (time-less-p (cdr b) (cdr a)))))
+         (system-time-locale "C")
+         (now (format-time-string "%a, %d %b %Y %H:%M:%S %z")))
+    (with-temp-file (expand-file-name "rss.xml" pub-dir)
+      (insert "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+              "<rss version=\"2.0\" xmlns:atom=\"http://www.w3.org/2005/Atom\">\n"
+              "<channel>\n"
+              (format "<title>%s</title>\n" (site-rss--escape "Kiran's Blog"))
+              (format "<link>%s/</link>\n" site-base-url)
+              (format "<atom:link href=\"%s/rss.xml\" rel=\"self\" type=\"application/rss+xml\"/>\n"
+                      site-base-url)
+              (format "<description>%s</description>\n"
+                      (site-rss--escape
+                       "Kiran's Ramblings on Life, Software, Games and Everything"))
+              "<language>en</language>\n"
+              (format "<lastBuildDate>%s</lastBuildDate>\n" now)
+              "<generator>Org mode</generator>\n")
+      (dolist (entry entries)
+        (let* ((file (car entry))
+               (date (cdr entry))
+               (title (org-publish-find-title file project))
+               (rel (file-relative-name (file-name-sans-extension file) base-dir))
+               (url (format "%s/%s.html" site-base-url rel))
+               (pubdate (format-time-string "%a, %d %b %Y %H:%M:%S %z" date))
+               (desc (site-rss--excerpt file)))
+          (insert "<item>\n"
+                  (format "<title>%s</title>\n" (site-rss--escape title))
+                  (format "<link>%s</link>\n" url)
+                  (format "<guid isPermaLink=\"true\">%s</guid>\n" url)
+                  (format "<pubDate>%s</pubDate>\n" pubdate)
+                  (format "<description>%s</description>\n" (site-rss--escape desc))
+                  "</item>\n")))
+      (insert "</channel>\n</rss>\n"))
+    (message "Wrote RSS feed (%d items) to %srss.xml" (length entries) pub-dir)))
+
+;;;; Project Alist
 (setq org-publish-project-alist
       `(("pages"
          :base-directory ,(html-dir)
@@ -1196,6 +1307,7 @@ holding export options."
          :sitemap-function org-publish-sitemap-custom
          :sitemap-style list
          :sitemap-format-entry org-publish-sitemap-custom-entry
+         :completion-function org-publish-rss
          :html-format-headline-function org-html-format-headline-custom-function
          :html-inline-images t
          :html-doctype "html5"
@@ -1212,7 +1324,7 @@ holding export options."
          :html-divs ((preamble "div" "preamble")
                      (content "main" "content")
                      (postamble "div" "postamble"))
-         :html-head "<link rel=\"stylesheet\" type=\"text/css\" href=\"/style.css\"/>"
+         :html-head "<link rel=\"stylesheet\" type=\"text/css\" href=\"/style.css\"/><link rel=\"alternate\" type=\"application/rss+xml\" title=\"Kiran's Blog\" href=\"/rss.xml\"/>"
          :section-numbers nil
          :with-toc nil)
 
